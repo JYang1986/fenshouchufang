@@ -1,0 +1,816 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>胡闹厨房 · 1-1 洋葱汤厨房</title>
+<style>
+  html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #2b1d14;
+    font-family: "Segoe UI", "Microsoft YaHei", "PingFang SC", sans-serif; }
+  #app { position: fixed; inset: 0; }
+  canvas { display: block; }
+  .hud { position: fixed; color: #fff; text-shadow: 0 2px 6px rgba(0,0,0,.55); pointer-events: none; user-select: none; z-index: 10; }
+  #title { top: 14px; left: 18px; }
+  #title h1 { margin: 0; font-size: 22px; letter-spacing: 1px; }
+  #title span { font-size: 13px; opacity: .85; }
+  #target { bottom: 16px; left: 18px; font-size: 15px; background: rgba(0,0,0,.38); padding: 8px 14px; border-radius: 10px; }
+  #target b { color: #ffd54a; }
+  #controls { bottom: 16px; right: 18px; font-size: 13px; background: rgba(0,0,0,.38); padding: 8px 12px; border-radius: 10px; }
+  kbd { display: inline-block; min-width: 20px; text-align: center; padding: 2px 6px; border-radius: 5px; background: #fff; color: #333;
+    font-weight: 700; font-size: 12px; margin: 0 1px; box-shadow: 0 2px 0 #bbb; }
+</style>
+<script type="importmap">
+{ "imports": { "three": "https://unpkg.com/three@0.160.0/build/three.module.js" } }
+</script>
+</head>
+<body>
+<div id="app"></div>
+<div id="title" class="hud"><h1>胡闹厨房 · 1-1 洋葱汤厨房</h1><span>阶段 1：场景 / 建模 / 移动</span></div>
+<div id="target" class="hud">对准：<b id="targetName">无</b></div>
+<div id="controls" class="hud"><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> 移动</div>
+
+<script type="module">
+import * as THREE from 'three';
+
+// =====================================================================
+//  模块 0：全局配置 CONFIG
+// =====================================================================
+const CONFIG = {
+  COLS: 11,            // 网格列数
+  ROWS: 7,             // 网格行数
+  CELL: 1.2,           // 每格尺寸（世界单位）
+  COUNTER_H: 0.85,     // 标准操作台高度
+  CHEF: {
+    SPEED: 3.6,        // 移动速度
+    RADIUS: 0.34,      // 碰撞半径
+    TURN_SPEED: 14,    // 转向平滑系数
+    BOB_AMP: 0.06,     // 走路颠簸幅度
+    BOB_FREQ: 11,      // 走路颠簸频率
+    SPAWN: { col: 5, row: 5 },
+  },
+  CAMERA: { FOV: 38, PITCH_DEG: 54, TARGET: new THREE.Vector3(0, 0.3, 0.15) },
+  LIGHT: { SUN_POS: new THREE.Vector3(7, 13, 6), SUN_COLOR: 0xfff0d6, SUN_INTENSITY: 2.6 },
+};
+
+// =====================================================================
+//  模块 1：网格地图数据（2D 字符数组，便于扩展）
+//  . 地面  C 操作台  S 灶台  B 切菜板  O 洋葱箱  W 出餐口  P 餐盘台  T 垃圾桶  I 中央岛台
+// =====================================================================
+const MAP_LAYOUT = [
+  'SSCBBCCCCCC', // 第 0 行：顶部一排
+  'O.........W', // 第 1 行：左侧洋葱箱 / 右侧出餐口
+  'C.........W',
+  'C....II...P', // 第 3 行：中央 2 格宽岛台 / 右侧餐盘台
+  'C.........C',
+  'C.........C',
+  'CTCCCCCCCCC', // 第 6 行：底部一排
+];
+
+const TILE_DEFS = {
+  '.': { name: '地面',   solid: false },
+  'C': { name: '操作台', solid: true, builder: 'counter' },
+  'S': { name: '灶台',   solid: true, builder: 'stove' },
+  'B': { name: '切菜板', solid: true, builder: 'cuttingBoard' },
+  'O': { name: '洋葱箱', solid: true, builder: 'onionCrate' },
+  'W': { name: '出餐口', solid: true, builder: 'servingWindow' },
+  'P': { name: '餐盘台', solid: true, builder: 'plateStack' },
+  'T': { name: '垃圾桶', solid: true, builder: 'trashCan' },
+  'I': { name: '中央岛台', solid: true, builder: 'island' },
+};
+
+// =====================================================================
+//  模块 2：通用工具
+// =====================================================================
+const DEG2RAD = Math.PI / 180;
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const lerp = (a, b, t) => a + (b - a) * t;
+/** 阻尼式插值系数（与帧率无关） */
+const damp = (rate, dt) => 1 - Math.exp(-rate * dt);
+/** 角度插值（走最短路径） */
+function lerpAngle(a, b, t) {
+  let d = (b - a) % (Math.PI * 2);
+  if (d > Math.PI) d -= Math.PI * 2;
+  if (d < -Math.PI) d += Math.PI * 2;
+  return a + d * t;
+}
+/** 为一组网格开启阴影 */
+function enableShadows(obj, cast = true, receive = true) {
+  obj.traverse(o => { if (o.isMesh) { o.castShadow = cast; o.receiveShadow = receive; } });
+  return obj;
+}
+
+// 共享材质缓存（避免重复创建）
+const _matCache = new Map();
+function mat(color, opts = {}) {
+  const key = color + '|' + JSON.stringify(opts);
+  if (!_matCache.has(key)) {
+    _matCache.set(key, new THREE.MeshStandardMaterial({ color, roughness: 0.85, metalness: 0, ...opts }));
+  }
+  return _matCache.get(key);
+}
+function box(w, h, d, color, opts) {
+  return new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat(color, opts));
+}
+function cyl(rt, rb, h, seg, color, opts) {
+  return new THREE.Mesh(new THREE.CylinderGeometry(rt, rb, h, seg), mat(color, opts));
+}
+function sphere(r, color, opts, w = 20, h = 14) {
+  return new THREE.Mesh(new THREE.SphereGeometry(r, w, h), mat(color, opts));
+}
+/** 创建一个网格并设置位置 */
+function place(mesh, x, y, z, parent) {
+  mesh.position.set(x, y, z);
+  if (parent) parent.add(mesh);
+  return mesh;
+}
+
+// =====================================================================
+//  模块 3：渲染器 / 场景 / 相机 / 光照
+// =====================================================================
+class Engine {
+  constructor(container) {
+    this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    this.renderer.setSize(window.innerWidth, window.innerHeight);
+    this.renderer.shadowMap.enabled = true;
+    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 1.05;
+    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+    container.appendChild(this.renderer.domElement);
+
+    this.scene = new THREE.Scene();
+    this.scene.background = new THREE.Color(0x3a2a1e);
+    this.scene.fog = new THREE.Fog(0x3a2a1e, 26, 48);
+
+    this.camera = new THREE.PerspectiveCamera(CONFIG.CAMERA.FOV, 1, 0.1, 100);
+    this.setupLights();
+    this.resize();
+    window.addEventListener('resize', () => this.resize());
+  }
+
+  setupLights() {
+    // 半球环境光：天空偏冷、地面偏暖
+    const hemi = new THREE.HemisphereLight(0xcfe6ff, 0xffd0a0, 1.1);
+    this.scene.add(hemi);
+
+    // 温暖的日光方向光（带软阴影）
+    const sun = new THREE.DirectionalLight(CONFIG.LIGHT.SUN_COLOR, CONFIG.LIGHT.SUN_INTENSITY);
+    sun.position.copy(CONFIG.LIGHT.SUN_POS);
+    sun.castShadow = true;
+    sun.shadow.mapSize.set(2048, 2048);
+    sun.shadow.camera.near = 1;
+    sun.shadow.camera.far = 40;
+    sun.shadow.camera.left = -9;
+    sun.shadow.camera.right = 9;
+    sun.shadow.camera.top = 9;
+    sun.shadow.camera.bottom = -9;
+    sun.shadow.bias = -0.0005;
+    sun.shadow.normalBias = 0.02;
+    this.scene.add(sun);
+    this.scene.add(sun.target);
+
+    // 冷色补光（无阴影），让暗面不死黑
+    const fill = new THREE.DirectionalLight(0xdfeaff, 0.55);
+    fill.position.set(-6, 8, -5);
+    this.scene.add(fill);
+  }
+
+  /** 根据宽高比自动拉远相机，确保整个厨房完整可见 */
+  resize() {
+    const w = window.innerWidth, h = window.innerHeight;
+    const aspect = w / h;
+    this.renderer.setSize(w, h);
+    this.camera.aspect = aspect;
+
+    const pitch = CONFIG.CAMERA.PITCH_DEG * DEG2RAD;
+    const tanH = Math.tan(CONFIG.CAMERA.FOV * 0.5 * DEG2RAD);
+    const halfW = CONFIG.COLS * CONFIG.CELL / 2 + 0.8;                 // 需要容纳的半宽
+    const halfD = (CONFIG.ROWS * CONFIG.CELL / 2 + 0.6) * Math.sin(pitch) + 1.8; // 需要容纳的半高（近似）
+    const dist = Math.max(halfW / (tanH * aspect), halfD / tanH, 9);
+
+    const dir = new THREE.Vector3(0, Math.sin(pitch), Math.cos(pitch));
+    this.camera.position.copy(CONFIG.CAMERA.TARGET).addScaledVector(dir, dist);
+    this.camera.lookAt(CONFIG.CAMERA.TARGET);
+    this.camera.updateProjectionMatrix();
+  }
+
+  render() { this.renderer.render(this.scene, this.camera); }
+}
+
+// =====================================================================
+//  模块 4：程序化 Canvas 纹理
+// =====================================================================
+const Textures = {
+  _canvas(w, h) { const c = document.createElement('canvas'); c.width = w; c.height = h; return [c, c.getContext('2d')]; },
+  _toTexture(canvas, repeatX = 1, repeatY = 1) {
+    const t = new THREE.CanvasTexture(canvas);
+    t.colorSpace = THREE.SRGBColorSpace;
+    t.wrapS = t.wrapT = THREE.RepeatWrapping;
+    t.repeat.set(repeatX, repeatY);
+    t.anisotropy = 8;
+    return t;
+  },
+
+  /** 棋盘格厨房地砖（一张纹理 = 1 格 = 2×2 块砖） */
+  checkerFloor() {
+    const S = 256, [c, g] = this._canvas(S, S);
+    const colors = ['#f7ebd1', '#e2c093'];
+    for (let y = 0; y < 2; y++) for (let x = 0; x < 2; x++) {
+      g.fillStyle = colors[(x + y) % 2];
+      g.fillRect(x * S / 2, y * S / 2, S / 2, S / 2);
+    }
+    // 细微颗粒噪点
+    for (let i = 0; i < 500; i++) {
+      g.fillStyle = `rgba(120,80,40,${Math.random() * 0.06})`;
+      g.fillRect(Math.random() * S, Math.random() * S, 2, 2);
+    }
+    // 砖缝
+    g.strokeStyle = 'rgba(130,90,50,0.35)';
+    g.lineWidth = 4;
+    g.beginPath();
+    for (const p of [0, S / 2, S]) { g.moveTo(p, 0); g.lineTo(p, S); g.moveTo(0, p); g.lineTo(S, p); }
+    g.stroke();
+    return this._toTexture(c, CONFIG.COLS, CONFIG.ROWS);
+  },
+
+  /** 出餐口传送带箭头（箭头指向纹理上方 = 世界 -Z = 朝外） */
+  conveyorArrows() {
+    const S = 256, [c, g] = this._canvas(S, S);
+    g.fillStyle = '#343841';
+    g.fillRect(0, 0, S, S);
+    // 横向履带纹
+    g.fillStyle = 'rgba(255,255,255,0.05)';
+    for (let y = 0; y < S; y += 16) g.fillRect(0, y, S, 7);
+    // 两个向上的箭头
+    const drawArrow = (cx, cy, scale) => {
+      g.save(); g.translate(cx, cy); g.scale(scale, scale);
+      g.fillStyle = '#ffd54a';
+      g.strokeStyle = '#2a2d33'; g.lineWidth = 4;
+      g.beginPath();
+      g.moveTo(0, -60); g.lineTo(55, 0); g.lineTo(25, 0); g.lineTo(25, 60);
+      g.lineTo(-25, 60); g.lineTo(-25, 0); g.lineTo(-55, 0); g.closePath();
+      g.fill(); g.stroke();
+      g.restore();
+    };
+    drawArrow(S * 0.3, S * 0.5, 0.8);
+    drawArrow(S * 0.72, S * 0.5, 0.8);
+    return this._toTexture(c);
+  },
+
+  /** 垃圾桶标志（透明背景） */
+  trashIcon() {
+    const S = 128, [c, g] = this._canvas(S, S);
+    g.clearRect(0, 0, S, S);
+    g.fillStyle = '#ffffff';
+    g.strokeStyle = '#ffffff';
+    g.lineCap = 'round';
+    // 桶盖
+    g.fillRect(34, 26, 60, 8);
+    g.fillRect(56, 18, 16, 8);
+    // 桶身
+    g.beginPath();
+    g.moveTo(42, 40); g.lineTo(86, 40); g.lineTo(80, 108); g.lineTo(48, 108); g.closePath();
+    g.fill();
+    // 竖纹
+    g.fillStyle = '#5b6770';
+    for (const x of [55, 64, 73]) g.fillRect(x, 52, 4, 44);
+    return this._toTexture(c);
+  },
+
+  /** 后墙窗户（天空） */
+  windowSky() {
+    const [c, g] = this._canvas(256, 128);
+    const grad = g.createLinearGradient(0, 0, 0, 128);
+    grad.addColorStop(0, '#79c4ff'); grad.addColorStop(1, '#dff3ff');
+    g.fillStyle = grad; g.fillRect(0, 0, 256, 128);
+    g.fillStyle = '#fff8a8'; g.beginPath(); g.arc(200, 34, 20, 0, Math.PI * 2); g.fill();
+    g.fillStyle = 'rgba(255,255,255,0.9)';
+    const cloud = (x, y, s) => { g.beginPath(); g.arc(x, y, 14 * s, 0, 7); g.arc(x + 18 * s, y - 6 * s, 12 * s, 0, 7); g.arc(x + 34 * s, y, 13 * s, 0, 7); g.fill(); };
+    cloud(40, 50, 1); cloud(120, 80, 0.8); cloud(90, 36, 0.6);
+    return this._toTexture(c);
+  },
+
+  /** 餐厅招牌文字 */
+  sign(text, sub) {
+    const [c, g] = this._canvas(512, 128);
+    g.fillStyle = '#b5793f'; g.fillRect(0, 0, 512, 128);
+    g.strokeStyle = '#7a4e26'; g.lineWidth = 12; g.strokeRect(6, 6, 500, 116);
+    g.fillStyle = '#fff4d6'; g.textAlign = 'center'; g.textBaseline = 'middle';
+    g.font = 'bold 60px "Microsoft YaHei", "PingFang SC", sans-serif';
+    g.fillText(text, 256, 50);
+    g.font = 'bold 26px "Segoe UI", sans-serif';
+    g.fillStyle = '#ffe2a8';
+    g.fillText(sub, 256, 98);
+    return this._toTexture(c);
+  },
+};
+
+// =====================================================================
+//  模块 5：模型工厂 Models（全部由基础几何体拼接，Q 版卡通风格）
+//  每个建造函数返回 THREE.Group，原点位于格子中心地面；"正面"细节朝本地 +Z
+// =====================================================================
+const Models = {
+  /** 简单文字标牌纹理 */
+  textTexture(text, bg, fg, w = 256, h = 96) {
+    const [c, g] = Textures._canvas(w, h);
+    g.fillStyle = bg; g.fillRect(0, 0, w, h);
+    g.strokeStyle = 'rgba(0,0,0,0.25)'; g.lineWidth = 8; g.strokeRect(4, 4, w - 8, h - 8);
+    g.fillStyle = fg; g.textAlign = 'center'; g.textBaseline = 'middle';
+    g.font = `bold ${Math.floor(h * 0.55)}px "Microsoft YaHei", "PingFang SC", sans-serif`;
+    g.fillText(text, w / 2, h / 2 + 2);
+    return Textures._toTexture(c);
+  },
+
+  /** 标准操作台：踢脚 + 柜体 + 台面 + 正面柜门/把手 */
+  counter(bodyColor = 0xf1ebdf, topColor = 0xb47a45) {
+    const g = new THREE.Group();
+    const S = CONFIG.CELL * 0.94, H = CONFIG.COUNTER_H;
+    place(box(S - 0.08, 0.1, S - 0.08, 0x7d6a55), 0, 0.05, 0, g);                                       // 踢脚
+    place(box(S, H - 0.16, S, bodyColor), 0, 0.1 + (H - 0.16) / 2, 0, g);                                // 柜体
+    place(box(S + 0.05, 0.08, S + 0.05, topColor, { roughness: 0.55 }), 0, H - 0.04, 0, g);              // 台面
+    for (const sx of [-1, 1]) {                                                                         // 正面两扇柜门
+      place(box(0.42, 0.46, 0.02, 0xe6dccb), sx * 0.26, 0.44, S / 2 + 0.005, g);
+      const handle = cyl(0.018, 0.018, 0.14, 10, 0x8a7a66, { metalness: 0.6, roughness: 0.35 });
+      handle.rotation.z = Math.PI / 2;
+      place(handle, sx * 0.09, 0.6, S / 2 + 0.03, g);
+    }
+    return g;
+  },
+
+  /** 中央岛台：双面柜门，深色台面 */
+  island() {
+    const g = this.counter(0xf3e3cf, 0x8f6a48);
+    const S = CONFIG.CELL * 0.94;
+    for (const sx of [-1, 1]) place(box(0.42, 0.46, 0.02, 0xe6dccb), sx * 0.26, 0.44, -(S / 2 + 0.005), g); // 背面柜门
+    return g;
+  },
+
+  /** 灶台：深色柜体 + 烤箱门 + 旋钮 + 两个带火眼的炉灶 */
+  stove() {
+    const g = new THREE.Group();
+    const S = CONFIG.CELL * 0.94, H = CONFIG.COUNTER_H;
+    place(box(S - 0.06, 0.1, S - 0.06, 0x26282e), 0, 0.05, 0, g);
+    place(box(S, H - 0.14, S, 0x50555f), 0, 0.1 + (H - 0.14) / 2, 0, g);
+    place(box(0.72, 0.42, 0.03, 0x2b2e34), 0, 0.4, S / 2 + 0.01, g);                                     // 烤箱门
+    place(box(0.52, 0.24, 0.02, 0x9fb3c8, { metalness: 0.6, roughness: 0.3 }), 0, 0.4, S / 2 + 0.03, g);  // 玻璃
+    place(box(0.56, 0.035, 0.04, 0xd9dde3, { metalness: 0.8, roughness: 0.25 }), 0, 0.66, S / 2 + 0.04, g); // 把手
+    for (const sx of [-1, 1]) {                                                                             // 旋钮
+      const k = cyl(0.05, 0.05, 0.05, 16, 0xff5a3c);
+      k.rotation.x = Math.PI / 2;
+      place(k, sx * 0.34, 0.76, S / 2 + 0.02, g);
+    }
+    place(box(S + 0.05, 0.06, S + 0.05, 0x1f2126, { roughness: 0.45 }), 0, H - 0.03, 0, g);                // 灶面
+    for (const sx of [-1, 1]) {                                                                             // 两个火眼
+      const x = sx * 0.27;
+      const ring = new THREE.Mesh(new THREE.TorusGeometry(0.2, 0.022, 8, 28), mat(0x6b6f78, { metalness: 0.6, roughness: 0.4 }));
+      ring.rotation.x = Math.PI / 2; place(ring, x, H + 0.02, 0, g);
+      place(cyl(0.18, 0.18, 0.02, 24, 0x2a2a2a), x, H + 0.005, 0, g);
+      place(cyl(0.11, 0.11, 0.03, 20, 0xff7a1a, { emissive: 0xff5500, emissiveIntensity: 1.5, roughness: 0.6 }), x, H + 0.012, 0, g);
+      for (const r of [0, Math.PI / 2]) {                                                                   // 十字格栅
+        const bar = box(0.4, 0.02, 0.03, 0x3a3d44); bar.rotation.y = r; place(bar, x, H + 0.035, 0, g);
+      }
+    }
+    return g;
+  },
+
+  /** 切菜板台：操作台 + 木质砧板 + 菜刀 */
+  cuttingBoard() {
+    const g = this.counter();
+    const H = CONFIG.COUNTER_H;
+    const board = place(box(0.74, 0.05, 0.5, 0xd29a5b, { roughness: 0.7 }), -0.04, H + 0.025, 0.04, g);
+    board.rotation.y = 0.22;
+    place(box(0.12, 0.05, 0.14, 0xb98448, { roughness: 0.7 }), 0.36, H + 0.025, 0.19, g);                // 砧板把手
+    const knife = new THREE.Group();
+    place(box(0.34, 0.012, 0.09, 0xdfe5ea, { metalness: 0.85, roughness: 0.25 }), 0, 0, 0, knife);         // 刀身
+    const tip = box(0.08, 0.012, 0.09, 0xdfe5ea, { metalness: 0.85, roughness: 0.25 }); tip.rotation.y = 0.5;
+    place(tip, 0.19, 0, -0.02, knife);                                                                     // 刀尖
+    place(box(0.17, 0.035, 0.045, 0x3b3b3b), -0.25, 0.006, 0, knife);                                      // 刀柄
+    place(box(0.05, 0.045, 0.055, 0x3b3b3b), -0.17, 0, 0, knife);                                          // 刀柄连接处
+    knife.position.set(0.0, H + 0.058, -0.1); knife.rotation.y = -0.3;
+    g.add(knife);
+    return g;
+  },
+
+  /** 洋葱食材箱：木板条箱 + 箱顶堆着的洋葱 */
+  onionCrate() {
+    const g = new THREE.Group();
+    const S = CONFIG.CELL * 0.9, H = 0.62;
+    place(box(S, H, S, 0xb07a44), 0, H / 2, 0, g);
+    for (const y of [0.13, 0.32, 0.51]) place(box(S + 0.03, 0.1, S + 0.03, 0x9b6634), 0, y, 0, g);          // 木板条
+    for (const sx of [-1, 1]) for (const sz of [-1, 1]) place(box(0.1, H + 0.05, 0.1, 0x7a4e26), sx * (S / 2 - 0.03), (H + 0.05) / 2, sz * (S / 2 - 0.03), g);
+    place(box(S - 0.14, 0.02, S - 0.14, 0x5a3a1e), 0, H - 0.01, 0, g);                                      // 箱内阴影
+    const onion = (x, z, s) => {
+      const o = new THREE.Group();
+      const b = sphere(0.17 * s, 0xe9b988, { roughness: 0.6 }, 18, 14); b.scale.set(1, 0.92, 1); place(b, 0, 0.15 * s, 0, o);
+      place(cyl(0, 0.035 * s, 0.1 * s, 8, 0x9ccc65), 0, 0.33 * s, 0, o);                                   // 顶部嫩芽
+      const root = cyl(0, 0.03 * s, 0.05 * s, 6, 0xc9a070); root.rotation.x = Math.PI; place(root, 0, 0.01, 0, o); // 根须
+      o.position.set(x, H, z); g.add(o);
+    };
+    onion(-0.22, -0.18, 1); onion(0.2, -0.2, 0.9); onion(-0.04, 0.17, 1.06); onion(0.27, 0.2, 0.85);
+    return g;
+  },
+
+  /** 出餐口（可多格合并）：传送带 + 箭头纹理 + 外侧窗框与标牌。外侧 = 本地 -Z */
+  servingWindow(span = 1) {
+    const g = new THREE.Group();
+    const L = span * CONFIG.CELL, W = CONFIG.CELL, H = CONFIG.COUNTER_H - 0.08;
+    const METAL = { metalness: 0.5, roughness: 0.4 };
+    place(box(L - 0.04, 0.1, W - 0.1, 0x26282e), 0, 0.05, 0, g);
+    place(box(L - 0.04, H - 0.22, W - 0.34, 0x3a3d45), 0, 0.1 + (H - 0.22) / 2, 0, g);                  // 内部挡板（顶面低于传送带）
+    for (const sz of [-1, 1]) place(box(L, H - 0.1, 0.14, 0x4b505a, METAL), 0, 0.1 + (H - 0.1) / 2, sz * (W / 2 - 0.07), g);
+    for (const sx of [-1, 1]) {
+      const r = cyl(0.08, 0.08, W - 0.3, 16, 0xc7ccd3, { metalness: 0.8, roughness: 0.3 });
+      r.rotation.x = Math.PI / 2; place(r, sx * (L / 2 - 0.1), H - 0.07, 0, g);
+    }
+    const beltTex = Textures.conveyorArrows(); beltTex.repeat.set(span, 1);
+    const belt = new THREE.Mesh(new THREE.PlaneGeometry(L - 0.2, W - 0.3), new THREE.MeshStandardMaterial({ map: beltTex, roughness: 0.8 }));
+    belt.rotation.x = -Math.PI / 2; belt.position.y = H - 0.06; belt.receiveShadow = true; g.add(belt);
+
+    // 外侧窗框：两根立柱 + 顶梁，中间留出餐口
+    const wz = -W / 2 - 0.1;
+    for (const sx of [-1, 1]) place(box(0.18, 2.3, 0.18, 0xe2b48c), sx * (L / 2 + 0.01), 1.15, wz, g);
+    place(box(L + 0.2, 0.8, 0.18, 0xe2b48c), 0, 1.9, wz, g);
+    place(box(L + 0.26, 0.08, 0.24, 0xa86f48), 0, 1.52, wz, g);                                           // 窗台横档
+    const sign = new THREE.Mesh(new THREE.PlaneGeometry(Math.min(L * 0.7, 1.6), 0.5),
+      new THREE.MeshStandardMaterial({ map: this.textTexture('出 餐 口', '#d9433b', '#fff4d6'), roughness: 0.8 }));
+    place(sign, 0, 1.9, wz + 0.095, g);
+    return g;
+  },
+
+  /** 餐盘堆放台：操作台 + 叠放的 3 个白色圆盘 */
+  plateStack() {
+    const g = this.counter();
+    const H = CONFIG.COUNTER_H;
+    for (let i = 0; i < 3; i++) {
+      const dx = (i % 2) * 0.02 - 0.01;
+      const p = cyl(0.35, 0.3, 0.045, 28, 0xffffff, { roughness: 0.35 }); place(p, dx, H + 0.025 + i * 0.05, 0, g); p.rotation.y = i * 0.6;
+      place(cyl(0.22, 0.22, 0.01, 24, 0xe4ebf1, { roughness: 0.35 }), dx, H + 0.05 + i * 0.05, 0, g);
+    }
+    return g;
+  },
+
+  /** 垃圾桶：金属桶身 + 盖子 + 把手 + 脚踏 + 标志 */
+  trashCan() {
+    const g = new THREE.Group();
+    const STEEL = { metalness: 0.35, roughness: 0.5 };
+    place(cyl(0.38, 0.32, 0.74, 22, 0x6d7c87, STEEL), 0, 0.37, 0, g);
+    for (const y of [0.2, 0.56]) {
+      const r = 0.32 + 0.06 * (y / 0.74) + 0.012;
+      const ring = new THREE.Mesh(new THREE.TorusGeometry(r, 0.014, 8, 28), mat(0x55636d, STEEL)); ring.rotation.x = Math.PI / 2; place(ring, 0, y, 0, g);
+    }
+    place(cyl(0.41, 0.41, 0.06, 22, 0x3f4a52), 0, 0.77, 0, g);
+    place(box(0.2, 0.05, 0.06, 0x2b333a), 0, 0.82, 0, g);
+    place(box(0.2, 0.04, 0.12, 0x3f4a52), 0, 0.03, 0.4, g);
+    const icon = new THREE.Mesh(new THREE.PlaneGeometry(0.42, 0.42), new THREE.MeshBasicMaterial({ map: Textures.trashIcon(), transparent: true }));
+    place(icon, 0, 0.42, 0.36, g);
+    return g;
+  },
+
+  /** Q 版厨师：胖身体 + 围裙 + 圆头 + 高帽 + 眼睛/腮红 + 伸出的双手。正面朝本地 +Z */
+  chef() {
+    const g = new THREE.Group();
+    const inner = new THREE.Group(); g.add(inner);
+    const SKIN = 0xffd9b8, WHITE = 0xffffff, DARK = 0x2b2b2b;
+    for (const sx of [-1, 1]) { const f = sphere(0.11, DARK); f.scale.set(1, 0.65, 1.25); place(f, sx * 0.16, 0.07, 0.03, inner); } // 鞋子
+    const body = sphere(0.34, WHITE, null, 24, 18); body.scale.set(1, 1.15, 0.9); place(body, 0, 0.5, 0, inner);                   // 身体
+    const apron = new THREE.Mesh(new THREE.CylinderGeometry(0.318, 0.2, 0.44, 24, 1, true, -0.8, 1.6),
+      new THREE.MeshStandardMaterial({ color: 0x4f9be0, roughness: 0.85, side: THREE.DoubleSide }));
+    place(apron, 0, 0.4, 0, inner);                                                                                                 // 围裙
+    place(box(0.2, 0.1, 0.03, 0x3f86c8), 0, 0.32, 0.25, inner);                                                                     // 围裙口袋
+    place(sphere(0.025, DARK), 0, 0.72, 0.292, inner); place(sphere(0.025, DARK), 0, 0.8, 0.275, inner);                            // 纽扣
+    place(sphere(0.27, SKIN, null, 26, 18), 0, 0.98, 0, inner);                                                                      // 头
+    for (const sx of [-1, 1]) {
+      place(sphere(0.036, DARK), sx * 0.1, 1.02, 0.247, inner);                                                                      // 眼睛
+      place(sphere(0.04, 0xff9f9f), sx * 0.17, 0.95, 0.2, inner);                                                                    // 腮红
+    }
+    place(sphere(0.03, 0xf7c29a), 0, 0.985, 0.268, inner);                                                                            // 鼻子
+    const mouth = sphere(0.03, 0xd96a6a); mouth.scale.set(1.4, 0.6, 0.5); place(mouth, 0, 0.925, 0.262, inner);                     // 嘴巴
+    place(cyl(0.25, 0.25, 0.16, 24, WHITE), 0, 1.24, 0, inner);                                                                      // 帽箍
+    const puff = sphere(0.3, WHITE, null, 24, 18); puff.scale.set(1, 0.75, 1); place(puff, 0, 1.42, 0, inner);                       // 帽顶
+    const arms = [];
+    for (const sx of [-1, 1]) {                                                                                                       // 手臂（向前伸出）
+      const arm = new THREE.Group();
+      const sleeve = cyl(0.065, 0.065, 0.24, 12, WHITE); sleeve.rotation.x = Math.PI / 2; place(sleeve, 0, 0, 0.12, arm);
+      place(sphere(0.085, SKIN), 0, 0, 0.27, arm);
+      arm.position.set(sx * 0.3, 0.62, 0.1);
+      arm.rotation.y = sx * 0.25;
+      inner.add(arm); arms.push(arm);
+    }
+    return { group: g, inner, arms };
+  },
+
+  /** 房间装饰：地砖、底座、后墙、窗户、招牌、置物架、矮侧墙 */
+  room() {
+    const g = new THREE.Group();
+    const W = CONFIG.COLS * CONFIG.CELL, D = CONFIG.ROWS * CONFIG.CELL;
+    const floor = new THREE.Mesh(new THREE.PlaneGeometry(W, D), new THREE.MeshStandardMaterial({ map: Textures.checkerFloor(), roughness: 0.7 }));
+    floor.rotation.x = -Math.PI / 2; floor.receiveShadow = true; g.add(floor);
+    place(box(W + 0.7, 0.14, D + 0.7, 0x6b4a2f), 0, -0.08, 0, g).receiveShadow = true;                               // 底座
+    const ground = new THREE.Mesh(new THREE.PlaneGeometry(80, 80), mat(0x4a3322, { roughness: 1 }));
+    ground.rotation.x = -Math.PI / 2; ground.position.y = -0.15; ground.receiveShadow = true; g.add(ground);
+
+    const wz = -(D / 2 + 0.25);
+    place(box(W + 0.7, 2.6, 0.3, 0xf0c9a2), 0, 1.3, wz, g);                                                           // 后墙
+    place(box(W + 0.7, 0.3, 0.34, 0x9b6a45), 0, 0.15, wz, g);                                                          // 踢脚线
+    // 窗户
+    const win = new THREE.Mesh(new THREE.PlaneGeometry(2.6, 1.2), new THREE.MeshBasicMaterial({ map: Textures.windowSky() }));
+    place(win, -2.6, 1.6, wz + 0.16, g);
+    for (const [x, y, w, h] of [[-2.6, 2.24, 2.8, 0.1], [-2.6, 0.96, 2.8, 0.1], [-3.95, 1.6, 0.1, 1.4], [-1.25, 1.6, 0.1, 1.4], [-2.6, 1.6, 0.06, 1.2], [-2.6, 1.6, 2.6, 0.06]]) {
+      place(box(w, h, 0.1, 0x8d5a3a), x, y, wz + 0.17, g);
+    }
+    // 招牌
+    place(box(3.1, 0.9, 0.08, 0x7a4e26), 2.7, 1.85, wz + 0.19, g);
+    const sign = new THREE.Mesh(new THREE.PlaneGeometry(2.9, 0.72), new THREE.MeshStandardMaterial({ map: Textures.sign('洋葱汤厨房', 'ONION SOUP · 1-1'), roughness: 0.8 }));
+    place(sign, 2.7, 1.85, wz + 0.24, g);
+    // 置物架 + 调料罐
+    place(box(3.2, 0.06, 0.32, 0x8d5a3a), 2.7, 0.95, wz + 0.31, g);
+    const jarColors = [0xe5493d, 0xf4c542, 0x6fbf73, 0x4f9be0];
+    jarColors.forEach((c, i) => {
+      place(cyl(0.11, 0.11, 0.22, 14, c), 1.6 + i * 0.72, 1.09, wz + 0.31, g);
+      place(cyl(0.12, 0.12, 0.05, 14, 0xf1ebdf), 1.6 + i * 0.72, 1.22, wz + 0.31, g);
+    });
+    // 四周矮墙
+    place(box(0.3, 0.45, D + 0.9, 0xe8b58c), -(W / 2 + 0.4), 0.225, 0, g);
+    place(box(0.3, 0.45, D + 0.9, 0xe8b58c), W / 2 + 0.4, 0.225, 0, g);
+    place(box(W + 1.1, 0.45, 0.3, 0xe8b58c), 0, 0.225, D / 2 + 0.4, g);
+    return g;
+  },
+};
+
+// =====================================================================
+//  模块 6：实体与网格地图（坐标换算、碰撞盒、实体注册表）
+// =====================================================================
+let NEXT_ENTITY_ID = 1;
+class Entity {
+  constructor(type, def, col, row, mesh, span = 1, rotY = 0, centerX = 0, centerZ = 0) {
+    this.id = NEXT_ENTITY_ID++;
+    this.type = type;     // 地图字符，如 'S'
+    this.def = def;       // TILE_DEFS 条目
+    this.col = col; this.row = row;
+    this.span = span;     // 占用的格数（沿本地 X）
+    this.rotY = rotY;
+    this.centerX = centerX; this.centerZ = centerZ;
+    this.mesh = mesh;
+    this.item = null;     // 预留：之后放在台面上的食材 / 锅 / 盘子
+  }
+}
+
+class Grid {
+  constructor(scene, layout) {
+    this.scene = scene;
+    this.layout = layout;
+    this.cols = CONFIG.COLS; this.rows = CONFIG.ROWS; this.cell = CONFIG.CELL;
+    this.solids = [];          // 碰撞 AABB：{ minX, maxX, minZ, maxZ }
+    this.entities = new Map(); // "col,row" -> Entity
+    this.build();
+  }
+
+  cellToWorld(col, row, out = new THREE.Vector3()) {
+    return out.set((col - (this.cols - 1) / 2) * this.cell, 0, (row - (this.rows - 1) / 2) * this.cell);
+  }
+  worldToCell(x, z) {
+    return { col: Math.round(x / this.cell + (this.cols - 1) / 2), row: Math.round(z / this.cell + (this.rows - 1) / 2) };
+  }
+  inBounds(col, row) { return col >= 0 && col < this.cols && row >= 0 && row < this.rows; }
+  tileAt(col, row) { return this.inBounds(col, row) ? this.layout[row][col] : null; }
+  entityAt(col, row) { return this.entities.get(col + ',' + row) || null; }
+
+  /** 根据格子所在边，决定模型"正面"朝向厨房内部 */
+  rotationFor(col, row) {
+    if (row === 0) return 0;                          // 顶部：朝 +Z
+    if (row === this.rows - 1) return Math.PI;        // 底部：朝 -Z
+    if (col === 0) return Math.PI / 2;                // 左侧：朝 +X
+    if (col === this.cols - 1) return -Math.PI / 2;   // 右侧：朝 -X
+    return 0;
+  }
+
+  addSolid(col, row, shrink = 0.03) {
+    const c = this.cellToWorld(col, row); const h = this.cell / 2 - shrink;
+    this.solids.push({ minX: c.x - h, maxX: c.x + h, minZ: c.z - h, maxZ: c.z + h });
+  }
+
+  build() {
+    const consumed = new Set();
+    for (let row = 0; row < this.rows; row++) {
+      for (let col = 0; col < this.cols; col++) {
+        const key = col + ',' + row;
+        if (consumed.has(key)) continue;
+        const ch = this.layout[row][col];
+        const def = TILE_DEFS[ch];
+        if (!def || !def.solid) continue;
+
+        // 出餐口：沿同一列向下合并连续的 W 格，建成一个整体
+        let span = 1;
+        if (ch === 'W') while (row + span < this.rows && this.layout[row + span][col] === 'W') span++;
+
+        const mesh = def.builder === 'servingWindow' ? Models.servingWindow(span) : Models[def.builder]();
+        enableShadows(mesh);
+        const first = this.cellToWorld(col, row), last = this.cellToWorld(col, row + span - 1);
+        const cx = (first.x + last.x) / 2, cz = (first.z + last.z) / 2, rotY = this.rotationFor(col, row);
+        mesh.position.set(cx, 0, cz);
+        mesh.rotation.y = rotY;
+        this.scene.add(mesh);
+
+        const ent = new Entity(ch, def, col, row, mesh, span, rotY, cx, cz);
+        for (let s = 0; s < span; s++) {
+          this.entities.set(col + ',' + (row + s), ent);
+          this.addSolid(col, row + s);
+          consumed.add(col + ',' + (row + s));
+        }
+      }
+    }
+  }
+
+  /**
+   * 单轴碰撞解决：厨师沿 axis 移动 dir 后，若与任一碰撞盒重叠，则贴回该盒边缘。
+   * X/Z 分开处理 → 斜着撞台面时会沿另一轴顺滑滑动而不会卡死。
+   */
+  resolveAxis(pos, radius, axis, dir) {
+    const p = axis === 'x' ? 'x' : 'z';
+    const EPS = 1e-4; // 刚好贴合（穿透量 ≤ EPS）视为不重叠，避免浮点误差导致被"弹开"或卡死
+    for (const b of this.solids) {
+      if (pos.x + radius <= b.minX + EPS || pos.x - radius >= b.maxX - EPS ||
+          pos.z + radius <= b.minZ + EPS || pos.z - radius >= b.maxZ - EPS) continue;
+      const bMin = axis === 'x' ? b.minX : b.minZ, bMax = axis === 'x' ? b.maxX : b.maxZ;
+      const d = dir !== 0 ? dir : (pos[p] < (bMin + bMax) / 2 ? 1 : -1);
+      pos[p] = d > 0 ? bMin - radius : bMax + radius;
+    }
+    // 房间外边界兜底
+    const halfW = this.cols * this.cell / 2 - radius, halfD = this.rows * this.cell / 2 - radius;
+    pos.x = clamp(pos.x, -halfW, halfW);
+    pos.z = clamp(pos.z, -halfD, halfD);
+  }
+}
+
+// =====================================================================
+//  模块 7：交互高亮（当前对准格子的黄色发光描边框）
+// =====================================================================
+class InteractionHighlight {
+  constructor(scene, grid) {
+    this.grid = grid;
+    this.target = null; this.span = 1; this.time = 0;
+    const c = CONFIG.CELL, h = CONFIG.COUNTER_H + 0.2, t = 0.05;
+    this.frameMat = new THREE.MeshBasicMaterial({ color: 0xffd54a, transparent: true, opacity: 0.95, depthWrite: false });
+    this.glowMat = new THREE.MeshBasicMaterial({ color: 0xffe680, transparent: true, opacity: 0.12, depthWrite: false });
+    const g = new THREE.Group();
+    const bar = (w, d, x, y, z) => { const m = new THREE.Mesh(new THREE.BoxGeometry(w, t, d), this.frameMat); m.position.set(x, y, z); g.add(m); };
+    for (const y of [h, 0.03]) {                                           // 顶框 + 底框
+      bar(c + t, t, 0, y, c / 2); bar(c + t, t, 0, y, -c / 2);
+      bar(t, c + t, c / 2, y, 0); bar(t, c + t, -c / 2, y, 0);
+    }
+    for (const sx of [-1, 1]) for (const sz of [-1, 1]) {                   // 四角立柱
+      const m = new THREE.Mesh(new THREE.BoxGeometry(t, h, t), this.frameMat); m.position.set(sx * c / 2, h / 2, sz * c / 2); g.add(m);
+    }
+    const glow = new THREE.Mesh(new THREE.BoxGeometry(c, h, c), this.glowMat); glow.position.y = h / 2; g.add(glow);
+    this.group = g; g.visible = false;
+    scene.add(g);
+  }
+
+  setTarget(ent) {
+    if (ent === this.target) return;
+    this.target = ent;
+    if (!ent) { this.group.visible = false; return; }
+    this.group.visible = true;
+    this.span = ent.span;
+    this.group.position.set(ent.centerX, 0, ent.centerZ);
+    this.group.rotation.y = ent.rotY;
+  }
+
+  update(dt) {
+    if (!this.group.visible) return;
+    this.time += dt;
+    const pulse = 0.5 + 0.5 * Math.sin(this.time * 6);
+    this.glowMat.opacity = 0.08 + 0.12 * pulse;
+    const s = 1 + 0.02 * pulse;
+    this.group.scale.set(s * this.span, 1, s);
+  }
+}
+
+class InteractionSystem {
+  constructor(scene, grid, hudEl) {
+    this.grid = grid;
+    this.highlight = new InteractionHighlight(scene, grid);
+    this.hudEl = hudEl;
+    this.lastEnt = undefined;
+    this.DIRS = [[0, 1], [1, 0], [0, -1], [-1, 0]]; // rotY = 0, 90°, 180°, 270° 对应的 (dCol, dRow)
+  }
+  /** 厨师正前方紧邻的格子（由厨师所在格 + 朝向决定） */
+  targetFor(chef) {
+    const idx = ((Math.round(chef.rotY / (Math.PI / 2)) % 4) + 4) % 4;
+    const c = this.grid.worldToCell(chef.pos.x, chef.pos.z);
+    return this.grid.entityAt(c.col + this.DIRS[idx][0], c.row + this.DIRS[idx][1]);
+  }
+  update(chef, dt) {
+    const ent = this.targetFor(chef);
+    this.highlight.setTarget(ent);
+    this.highlight.update(dt);
+    if (ent !== this.lastEnt) { this.lastEnt = ent; if (this.hudEl) this.hudEl.textContent = ent ? ent.def.name : '无'; }
+  }
+}
+
+// =====================================================================
+//  模块 8：键盘输入
+// =====================================================================
+class InputManager {
+  constructor() {
+    this.keys = new Set();
+    this.vector = { x: 0, z: 0 };
+    const map = { KeyW: 'up', ArrowUp: 'up', KeyS: 'down', ArrowDown: 'down', KeyA: 'left', ArrowLeft: 'left', KeyD: 'right', ArrowRight: 'right' };
+    window.addEventListener('keydown', e => { if (map[e.code]) { e.preventDefault(); this.keys.add(map[e.code]); } });
+    window.addEventListener('keyup', e => { if (map[e.code]) this.keys.delete(map[e.code]); });
+    window.addEventListener('blur', () => this.keys.clear());
+  }
+  update() {
+    // 相机从 +Z 朝 -Z 俯视：屏幕"上" = 世界 -Z，屏幕"右" = 世界 +X
+    let x = 0, z = 0;
+    if (this.keys.has('up')) z -= 1;
+    if (this.keys.has('down')) z += 1;
+    if (this.keys.has('left')) x -= 1;
+    if (this.keys.has('right')) x += 1;
+    const len = Math.hypot(x, z);
+    this.vector.x = len > 0 ? x / len : 0;
+    this.vector.z = len > 0 ? z / len : 0;
+    return this.vector;
+  }
+}
+
+// =====================================================================
+//  模块 9：厨师（移动 / 平滑转向 / 碰撞 / 走路动画）
+// =====================================================================
+class Chef {
+  constructor(scene, grid, spawn) {
+    this.grid = grid;
+    const m = Models.chef();
+    this.group = m.group; this.inner = m.inner; this.arms = m.arms;
+    enableShadows(this.group);
+    this.pos = grid.cellToWorld(spawn.col, spawn.row);
+    this.radius = CONFIG.CHEF.RADIUS;
+    this.rotY = 0;          // 初始面向相机（+Z）
+    this.bobT = 0;
+    this.moveAmt = 0;
+    this.group.position.copy(this.pos);
+    scene.add(this.group);
+  }
+
+  update(dt, v) {
+    const C = CONFIG.CHEF;
+    const moving = v.x !== 0 || v.z !== 0;
+    if (moving) {
+      const step = C.SPEED * dt;
+      // 分轴移动 + 分轴解决：只处理实际发生位移的轴 → 贴台面斜向移动时可顺滑滑动
+      if (v.x !== 0) { this.pos.x += v.x * step; this.grid.resolveAxis(this.pos, this.radius, 'x', v.x); }
+      if (v.z !== 0) { this.pos.z += v.z * step; this.grid.resolveAxis(this.pos, this.radius, 'z', v.z); }
+      this.rotY = lerpAngle(this.rotY, Math.atan2(v.x, v.z), damp(C.TURN_SPEED, dt));     // 平滑转向移动方向
+      this.rotY = Math.atan2(Math.sin(this.rotY), Math.cos(this.rotY));                    // 归一化到 (-π, π]
+    }
+    this.moveAmt = lerp(this.moveAmt, moving ? 1 : 0, damp(10, dt));
+    this.bobT += dt * C.BOB_FREQ * this.moveAmt;
+
+    // 上下颠簸 + 轻微左右摇摆 + 前倾
+    this.inner.position.y = Math.abs(Math.sin(this.bobT)) * C.BOB_AMP * this.moveAmt;
+    this.inner.rotation.z = Math.sin(this.bobT) * 0.07 * this.moveAmt;
+    this.inner.rotation.x = -0.05 * this.moveAmt;
+    // 双手前后摆动
+    const swing = Math.sin(this.bobT) * 0.45 * this.moveAmt;
+    this.arms[0].rotation.x = 0.35 + swing;
+    this.arms[1].rotation.x = 0.35 - swing;
+
+    this.group.position.copy(this.pos);
+    this.group.rotation.y = this.rotY;
+  }
+}
+
+// =====================================================================
+//  模块 10：游戏主类与渲染循环
+// =====================================================================
+class Game {
+  constructor() {
+    this.engine = new Engine(document.getElementById('app'));
+    const scene = this.engine.scene;
+
+    scene.add(enableShadows(Models.room(), false, true));     // 房间（只接收阴影）
+    this.grid = new Grid(scene, MAP_LAYOUT);                  // 网格地图 + 台面实体
+    this.input = new InputManager();
+    this.chef = new Chef(scene, this.grid, CONFIG.CHEF.SPAWN);
+    this.interaction = new InteractionSystem(scene, this.grid, document.getElementById('targetName'));
+
+    this.clock = new THREE.Clock();
+    this.loop = this.loop.bind(this);
+    requestAnimationFrame(this.loop);
+  }
+
+  loop() {
+    requestAnimationFrame(this.loop);
+    const dt = Math.min(this.clock.getDelta(), 0.05);
+    const v = this.input.update();
+    this.chef.update(dt, v);
+    this.interaction.update(this.chef, dt);
+    this.engine.render();
+  }
+}
+
+new Game();
+</script>
+</body>
+</html>
